@@ -1,0 +1,238 @@
+From 31b5aefe233e06c85be8d5f058fcf797a76d2729 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 4 Dec 2026 23:58:43 +0000
+Subject: [PATCH] feat(db): migra o banco de SQLite para PostgreSQL
+
+- Migrador usa FluentMigrator.Runner.Postgres e Npgsql
+- M001 reescrita em dialeto Postgres (identity, bigint em Posicao, varchar com limite)
+- Espera o Postgres aceitar conexoes antes de migrar (falhas transitorias apenas)
+- ConnectionStrings__Default passa a ser obrigatoria (sem fallback para arquivo)
+- Remove kanban.db versionado e o diretorio de dados do SQLite no Dockerfile
+---
+ .gitignore                                 |   3 ++
+ Dockerfile                                 |   1 -
+ Kanban.Database/Kanban.Database.csproj     |   4 +--
+ Kanban.Database/Migrador.cs                |  38 +++++++++++++++++++--
+ Kanban.Database/Migrations/M001_Inicial.cs |  37 ++++++++++----------
+ Kanban.Database/Program.cs                 |  14 ++++++--
+ kanban.db                                  | Bin 49152 -> 0 bytes
+ 7 files changed, 71 insertions(+), 26 deletions(-)
+ delete mode 100644 kanban.db
+
+diff --git a/.gitignore b/.gitignore
+index bbcb2d2..f204e8b 100644
+--- a/.gitignore
++++ b/.gitignore
+@@ -424,3 +424,6 @@ FodyWeavers.xsd
+ 
+ # Official VS Code C# Dev Kit Extension exclusion
+ #*.lscache
++
++# Bancos SQLite locais (o projeto agora usa PostgreSQL)
++*.db
+diff --git a/Dockerfile b/Dockerfile
+index 5a5f98a..569d695 100644
+--- a/Dockerfile
++++ b/Dockerfile
+@@ -6,6 +6,5 @@ RUN dotnet publish Kanban.Database/Kanban.Database.csproj -c Release -o /app/pub
+ FROM mcr.microsoft.com/dotnet/aspnet:10.0
+ WORKDIR /app
+ COPY --from=build /app/publish ./
+-RUN mkdir -p /app/data && chown ${APP_UID}:${APP_UID} /app/data
+ USER ${APP_UID}
+ ENTRYPOINT ["dotnet", "Kanban.Database.dll"]
+\ No newline at end of file
+diff --git a/Kanban.Database/Kanban.Database.csproj b/Kanban.Database/Kanban.Database.csproj
+index 234c0ba..2086a97 100644
+--- a/Kanban.Database/Kanban.Database.csproj
++++ b/Kanban.Database/Kanban.Database.csproj
+@@ -8,8 +8,8 @@
+   </PropertyGroup>
+ 
+   <ItemGroup>
+-    <PackageReference Include="FluentMigrator.Runner.SQLite" Version="8.0.1" />
+-    <PackageReference Include="Microsoft.Data.Sqlite" Version="10.*" />
++    <PackageReference Include="FluentMigrator.Runner.Postgres" Version="8.0.1" />
++    <PackageReference Include="Npgsql" Version="10.*" />
+   </ItemGroup>
+ 
+ </Project>
+diff --git a/Kanban.Database/Migrador.cs b/Kanban.Database/Migrador.cs
+index c8e4d6b..b60c32c 100644
+--- a/Kanban.Database/Migrador.cs
++++ b/Kanban.Database/Migrador.cs
+@@ -1,16 +1,22 @@
+ using FluentMigrator.Runner;
+ using Microsoft.Extensions.DependencyInjection;
++using Npgsql;
+ 
+ namespace Kanban.Database;
+ 
+ public static class Migrador
+ {
++    private const int Tentativas = 30;
++    private static readonly TimeSpan Espera = TimeSpan.FromSeconds(2);
++
+     public static void Aplicar(string conexao)
+     {
++        AguardarBanco(conexao);
++
+         using var provedor = new ServiceCollection()
+             .AddFluentMigratorCore()
+             .ConfigureRunner(r => r
+-                .AddSQLite()
++                .AddPostgres()
+                 .WithGlobalConnectionString(conexao)
+                 .ScanIn(typeof(Migrador).Assembly).For.Migrations())
+             .AddLogging(l => l.AddFluentMigratorConsole())
+@@ -19,4 +25,32 @@ public static class Migrador
+         using var escopo = provedor.CreateScope();
+         escopo.ServiceProvider.GetRequiredService<IMigrationRunner>().MigrateUp();
+     }
+-}
+\ No newline at end of file
++
++    // O Postgres pode levar alguns segundos para aceitar conexões (ex.: container recém-iniciado).
++    // Só tenta de novo em falhas transitórias; senha errada ou banco inexistente falham na hora.
++    private static void AguardarBanco(string conexao)
++    {
++        for (var tentativa = 1; ; tentativa++)
++        {
++            try
++            {
++                using var teste = new NpgsqlConnection(conexao);
++                teste.Open();
++                return;
++            }
++            catch (Exception ex) when (tentativa < Tentativas && EhFalhaTransitoria(ex))
++            {
++                Console.WriteLine($"Banco indisponível ({tentativa}/{Tentativas}): {ex.Message}");
++                Thread.Sleep(Espera);
++            }
++        }
++    }
++
++    private static bool EhFalhaTransitoria(Exception ex) => ex switch
++    {
++        PostgresException pg => pg.SqlState == PostgresErrorCodes.CannotConnectNow,
++        NpgsqlException => true,
++        TimeoutException => true,
++        _ => false
++    };
++}
+diff --git a/Kanban.Database/Migrations/M001_Inicial.cs b/Kanban.Database/Migrations/M001_Inicial.cs
+index 7bdacd0..479a973 100644
+--- a/Kanban.Database/Migrations/M001_Inicial.cs
++++ b/Kanban.Database/Migrations/M001_Inicial.cs
+@@ -7,31 +7,30 @@ public class M001_Inicial : ForwardOnlyMigration
+ {
+     public override void Up()
+     {
+-        // Banco que já foi criado pelo EF: só registra a versão
+-        if (Schema.Table("Quadros").Exists())
+-            return;
+-
+         Execute.Sql("""
+             CREATE TABLE "Quadros" (
+-                "Id" INTEGER NOT NULL CONSTRAINT "PK_Quadros" PRIMARY KEY AUTOINCREMENT,
+-                "Nome" TEXT NOT NULL,
+-                "Cor" INTEGER NOT NULL
++                "Id" integer GENERATED BY DEFAULT AS IDENTITY,
++                "Nome" varchar(250) NOT NULL,
++                "Cor" integer NOT NULL,
++                CONSTRAINT "PK_Quadros" PRIMARY KEY ("Id")
+             );
+             CREATE TABLE "Colunas" (
+-                "Id" INTEGER NOT NULL CONSTRAINT "PK_Colunas" PRIMARY KEY AUTOINCREMENT,
+-                "QuadroId" INTEGER NOT NULL,
+-                "Nome" TEXT NOT NULL,
+-                "Cor" INTEGER NOT NULL,
+-                "Posicao" INTEGER NOT NULL,
++                "Id" integer GENERATED BY DEFAULT AS IDENTITY,
++                "QuadroId" integer NOT NULL,
++                "Nome" varchar(250) NOT NULL,
++                "Cor" integer NOT NULL,
++                "Posicao" bigint NOT NULL,
++                CONSTRAINT "PK_Colunas" PRIMARY KEY ("Id"),
+                 CONSTRAINT "FK_Colunas_Quadros_QuadroId" FOREIGN KEY ("QuadroId") REFERENCES "Quadros" ("Id") ON DELETE CASCADE
+             );
+             CREATE TABLE "Cartoes" (
+-                "Id" INTEGER NOT NULL CONSTRAINT "PK_Cartoes" PRIMARY KEY AUTOINCREMENT,
+-                "ColunaId" INTEGER NOT NULL,
+-                "Nome" TEXT NOT NULL,
+-                "Cor" INTEGER NOT NULL,
+-                "Posicao" INTEGER NOT NULL,
+-                "Descricao" TEXT NULL,
++                "Id" integer GENERATED BY DEFAULT AS IDENTITY,
++                "ColunaId" integer NOT NULL,
++                "Nome" varchar(250) NOT NULL,
++                "Cor" integer NOT NULL,
++                "Posicao" bigint NOT NULL,
++                "Descricao" varchar(2500) NULL,
++                CONSTRAINT "PK_Cartoes" PRIMARY KEY ("Id"),
+                 CONSTRAINT "FK_Cartoes_Colunas_ColunaId" FOREIGN KEY ("ColunaId") REFERENCES "Colunas" ("Id") ON DELETE CASCADE
+             );
+             CREATE UNIQUE INDEX "IX_Quadros_Nome" ON "Quadros" ("Nome");
+@@ -41,4 +40,4 @@ public class M001_Inicial : ForwardOnlyMigration
+             CREATE INDEX "IX_Cartoes_ColunaId_Posicao" ON "Cartoes" ("ColunaId", "Posicao");
+             """);
+     }
+-}
+\ No newline at end of file
++}
+diff --git a/Kanban.Database/Program.cs b/Kanban.Database/Program.cs
+index 136c9f0..7e1f6d8 100644
+--- a/Kanban.Database/Program.cs
++++ b/Kanban.Database/Program.cs
+@@ -1,4 +1,14 @@
+ ﻿using Kanban.Database;
+ 
+-Migrador.Aplicar(Environment.GetEnvironmentVariable("ConnectionStrings__Default")
+-    ?? "Data Source=kanban.db");
+\ No newline at end of file
++var conexao = Environment.GetEnvironmentVariable("ConnectionStrings__Default");
++
++if (string.IsNullOrWhiteSpace(conexao))
++{
++    Console.Error.WriteLine(
++        "ERRO: defina a variável de ambiente ConnectionStrings__Default " +
++        "(ex.: Host=localhost;Port=5432;Database=kanban;Username=kanban;Password=...).");
++    return 1;
++}
++
++Migrador.Aplicar(conexao);
++return 0;
+diff --git a/kanban.db b/kanban.db
+deleted file mode 100644
+index 5c38168753f31ad1695b47e240e19e54b432f410..0000000000000000000000000000000000000000
+GIT binary patch
+literal 0
+HcmV?d00001
+
+literal 49152
+zcmeI)&u-#I9KdmVVZ)z<vQkxX$YtuN(xN04o84AwtEx+lv$7UULZC`6MHIXe5`iob
+zwTEh@Y}*H@sysrkz4saV2z`p4+e63p7z_!la_FJnuLZ)`p5M&xGc&eE`Ezny?N43t
+zVl+PQOvPjEfu`%)Qz0}>OUn0_e21I2?;Q&_J=|IInbbbK{v((FRohHo>+k%Yf13L{
+z|J&A&*}t+sXWz~Il6fzEy{0s$5I_I{1Q0;r?GbpjnJSpu`qgfK*mJ+LPupf^JRP}{
+zwmBMH4m)<QeKeZ%yPc6bzGXJ7a?=vFQ?X8kv8I3_>W(l}F+)5w!idJ6FjP>Z_<c52
+z_*~Y%zp{R3bndDso2v4bV;{HHw!tg3wgLVH#aEf-?ES1K?c>W%Z#;@*9~{r#%zi}y
+zRe5mM%RY>_n0<OV`{i(c_QAo-%It3|w6+03_Ftz`g<WZ%2<?M5PTJmSwVz&9Y4qBl
+zE_K99Hi-YjgN;;Sdt3kM+iB;ULD-3^FH<UTv;1Y%ijI?9R>;k;dxjijP3xJ}5Kg@*
+zoL03e%(`>ZY?S43IfR~vW7QBx4ZBuuoQdbwnJBlKb=#5AYnId8Q_*H)??%k<3ctys
+zX`RZdRCVDgb2Pr$mhfaal2-<<xRdVKn?Z((E)!9Oqv;&Z(os`yJ_QYNSZ`SNGsn*_
+zGLed+VI5ix%Q3AJNjM*D60hh@zlv40<YYC=CuX@~<+8=s)B8b}d=Yd>P(+p7Sn85l
+zyt{NsSm=#i5)7Byx;do%uexNJJ!rC;^YgjC%sy-IB70=muVlaaEa9`iuKDb$i26t_
+zvd`n)fqho!jqG<tm4oIgsiz7%JNi}KZ~a&9c+wvY?cs}2WcS`;7LhaF4MBaqWf}>i
+zd~q@8yS@6*5Ec1oY1%bQJ|Ti>b1{`Q1rw*(y_YJyFI$oKZ&xj|t%63XN~lIGJ|O0o
+z1~;lmfrYloSyGfw{<Qb>pB^PQ3cI`dnV<6H<v=do+Y|TYr914pOJDCVq`q|W;jnY=
+z?#YtHoD8ey|J3A*4FLoYKmY**5I_I{1Q0*~0R;Yk0y}y#^Z0{<(!t03j}G=rPekdH
+zPd|DhU$s){QQIE&yZz1}EA!Ix|7h~Xh5!NxAb<b@2q1s}0tg_000J=-NF*{D@8|#W
+zm;TuhKmY**5I_I{1Q0*~0R#|0AjSf$|6|;_q=o<j2q1s}0tg_000IagfPfNU{m)Q9
+z009ILKmY**5I_I{1Q0+V{sOH3<KM?*hyVfzAb<b@2q1s}0tg_0fcO9Z`1^mx0Rjjh
+zfB*srAb<b@2q1s}0`V4L{U7iCB|8KVKmY**5I_I{1Q0*~0R%h&*8hwH1Q0*~0R#|0
+z009ILKmY**;xEAZKmL78h6o^l00IagfB*srAb<b@2(bQV3?P620tg_000IagfB*sr
+JAP|3ne*r<!ObGx0
+
+-- 
+2.43.0
+
